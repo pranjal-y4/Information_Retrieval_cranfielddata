@@ -1,0 +1,462 @@
+package ie.tcd.saurabhdeshmukh;
+
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
+import java.io.BufferedWriter;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.*;
+import java.util.stream.Collectors;
+
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.Tokenizer;
+import org.apache.lucene.analysis.core.LowerCaseFilter;
+import org.apache.lucene.analysis.core.StopFilter;
+import org.apache.lucene.analysis.en.EnglishAnalyzer;
+import org.apache.lucene.analysis.en.KStemFilter;
+import org.apache.lucene.analysis.miscellaneous.ASCIIFoldingFilter;
+import org.apache.lucene.analysis.miscellaneous.PerFieldAnalyzerWrapper;
+import org.apache.lucene.analysis.miscellaneous.LengthFilter;
+import org.apache.lucene.analysis.shingle.ShingleFilter;
+import org.apache.lucene.analysis.standard.ClassicFilter;
+import org.apache.lucene.analysis.standard.ClassicTokenizer;
+import org.apache.lucene.analysis.synonym.SynonymGraphFilter;
+import org.apache.lucene.analysis.synonym.SynonymMap;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.FieldType;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.*;
+import org.apache.lucene.queryparser.classic.MultiFieldQueryParser;
+import org.apache.lucene.queryparser.classic.ParseException;
+import org.apache.lucene.queryparser.classic.QueryParser;
+import org.apache.lucene.search.*;
+import org.apache.lucene.search.similarities.BM25Similarity;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.util.QueryBuilder;
+
+/**
+ * Lucene 8.6.3 — BM25F-style Cranfield run with:
+ *  - Custom analyzer (light norm; per-field stemming; optional synonyms)
+ *  - Bigram fields (shingles)
+ *  - Field boosts + explicit phrase boosts + MSM
+ *  - Tiny PRF (safe)
+ *  - Second-pass proximity reranker
+ *  - TREC runfile output (MAX_HITS=1000)
+ *
+ * Usage:
+ *   java ie.tcd.saurabhdeshmukh.BM25ProRun <cran.all.1400> <cran.qry> <output.run>
+ */
+public class BM25ProRun {
+
+    // ---------- Paths / constants ----------
+    private static final String INDEX_DIRECTORY = "BM25index_v863";
+    private static final int MAX_HITS = 1000;
+    private static final int RERANK_WINDOW = 150;
+
+    // BM25 tuned for Cranfield abstracts
+    private static final float K1 = 1.1f;
+    private static final float B  = 0.35f;
+
+    // Field names
+    private static final String F_ID       = "id";
+    private static final String F_TITLE    = "title";
+    private static final String F_AUTHOR   = "author";
+    private static final String F_BODY     = "body";
+    private static final String F_ALL      = "all";
+    private static final String F_TITLE_BI = "title_bi";
+    private static final String F_BODY_BI  = "body_bi";
+
+    // Boosts
+    private static final float BOOST_TITLE        = 2.8f;
+    private static final float BOOST_BODY         = 1.0f;
+    private static final float BOOST_AUTHOR       = 0.4f;
+    private static final float BOOST_ALL          = 0.25f;
+    private static final float BOOST_TITLE_BI     = 1.2f;
+    private static final float BOOST_BODY_BI      = 1.2f;
+    private static final float BOOST_TITLE_PHRASE = 2.5f;
+    private static final float BOOST_BODY_PHRASE  = 1.4f;
+
+    // Phrase slop
+    private static final int TITLE_PHRASE_SLOP = 1;
+    private static final int BODY_PHRASE_SLOP  = 2;
+
+    // Minimum-should-match rule ("2<75%"): enforced manually
+    private static final String MSM_RULE = "2<75%";
+
+    // PRF (pseudo-relevance feedback)
+    private static final boolean USE_PRF = true;
+    private static final int PRF_DOCS   = 3;
+    private static final int PRF_TERMS  = 4;
+    private static final float PRF_BOOST = 0.25f;
+
+    // ---------- Analyzer & field types ----------
+
+    private static FieldType tvType(boolean stored) {
+        FieldType ft = new FieldType();
+        ft.setIndexOptions(IndexOptions.DOCS_AND_FREQS_AND_POSITIONS_AND_OFFSETS);
+        ft.setTokenized(true);
+        ft.setStored(stored);
+        ft.setStoreTermVectors(true);
+        ft.setStoreTermVectorPositions(true);
+        ft.setStoreTermVectorOffsets(true);
+        ft.freeze();
+        return ft;
+    }
+    private static final FieldType TV_NOTSTORED = tvType(false);
+
+    /** Build a tiny & safe synonym map; returns null if empty to avoid runtime error. */
+    private static SynonymMap buildSyns() throws IOException {
+        SynonymMap.Builder b = new SynonymMap.Builder(true);
+        // Add *very safe* pairs here if you want synonyms enabled:
+        // b.add(new CharsRef("aircraft"), new CharsRef("airplane"), true);
+        // b.add(new CharsRef("airplane"), new CharsRef("aircraft"), true);
+
+        SynonymMap map = b.build();
+        return (map.fst == null) ? null : map; // IMPORTANT: return null if no entries, or SynonymGraphFilter will throw
+    }
+
+    /** Per-field analyzer with the exact pipeline requested. */
+    private static Analyzer buildCranAnalyzer(boolean useSyns) throws IOException {
+        final SynonymMap syns = useSyns ? buildSyns() : null;
+
+        Analyzer base = new Analyzer() {
+            @Override
+            protected TokenStreamComponents createComponents(String field) {
+                Tokenizer source = new ClassicTokenizer();
+                TokenStream t = new ClassicFilter(source);
+                t = new ASCIIFoldingFilter(t);
+                t = new LengthFilter(t, 2, 40);
+                t = new LowerCaseFilter(t);
+                t = new StopFilter(t, EnglishAnalyzer.ENGLISH_STOP_WORDS_SET);
+
+                boolean isTitle  = F_TITLE.equals(field) || F_TITLE_BI.equals(field);
+                boolean isBody   = F_BODY.equals(field) || F_BODY_BI.equals(field) || F_ALL.equals(field);
+                boolean isBigram = F_TITLE_BI.equals(field) || F_BODY_BI.equals(field);
+
+                // Only add synonyms if we actually have some
+                if (syns != null) {
+                    t = new SynonymGraphFilter(t, syns, true);
+                }
+
+                // Stemming policy
+                if (isTitle) {
+                    t = new KStemFilter(t); // titles: KStem only
+                } else if (isBody) {
+                    t = new KStemFilter(t); // bodies & "all": KStem → Porter
+                    t = new org.apache.lucene.analysis.en.PorterStemFilter(t);
+                }
+
+                // Bigrams only for *_bi
+                if (isBigram) {
+                    ShingleFilter sf = new ShingleFilter(t, 2, 2);
+                    sf.setOutputUnigrams(false);
+                    t = sf;
+                }
+
+                return new TokenStreamComponents(source, t);
+            }
+        };
+
+        Map<String, Analyzer> per = new HashMap<>();
+        per.put(F_TITLE, base);
+        per.put(F_AUTHOR, base);
+        per.put(F_BODY, base);
+        per.put(F_ALL, base);
+        per.put(F_TITLE_BI, base);
+        per.put(F_BODY_BI, base);
+        return new PerFieldAnalyzerWrapper(base, per);
+    }
+
+    // ---------- Cranfield parsing ----------
+
+    static class CranDoc { String id = "", title = "", author = "", body = ""; }
+
+    private static String append(String a, String b) { return (a == null || a.isEmpty()) ? b : a + " " + b; }
+    private static String ne(String s) { return (s == null) ? "" : s; }
+
+    static List<CranDoc> readCranDocs(Path cranAll) throws IOException {
+        List<CranDoc> out = new ArrayList<>();
+        CranDoc cur = null;
+        String sec = "";
+        for (String raw : Files.readAllLines(cranAll, StandardCharsets.UTF_8)) {
+            String line = raw.trim();
+            if (line.startsWith(".I")) {
+                if (cur != null) out.add(cur);
+                cur = new CranDoc();
+                cur.id = line.substring(2).trim();
+                sec = "";
+            } else if (line.equals(".T")) {
+                sec = "T";
+            } else if (line.equals(".A")) {
+                sec = "A";
+            } else if (line.equals(".B")) {
+                sec = "B"; // ignored
+            } else if (line.equals(".W")) {
+                sec = "W";
+            } else if (cur != null) {
+                switch (sec) {
+                    case "T": cur.title  = append(cur.title,  raw); break;
+                    case "A": cur.author = append(cur.author, raw); break;
+                    case "W": cur.body   = append(cur.body,   raw); break;
+                    default: /* ignore */ break;
+                }
+            }
+        }
+        if (cur != null) out.add(cur);
+        return out;
+    }
+
+    static Map<Integer, String> readCranQueries(Path qry) throws IOException {
+        Map<Integer, String> out = new LinkedHashMap<>();
+        Integer id = null; StringBuilder buf = new StringBuilder(); boolean inW = false;
+        for (String raw : Files.readAllLines(qry, StandardCharsets.UTF_8)) {
+            String line = raw.trim();
+            if (line.startsWith(".I")) {
+                if (id != null) { out.put(id, buf.toString().trim()); buf.setLength(0); }
+                id = Integer.parseInt(line.substring(2).trim());
+                inW = false;
+            } else if (line.equals(".W")) {
+                inW = true;
+            } else if (inW) {
+                if (buf.length() > 0) buf.append(' ');
+                buf.append(raw);
+            }
+        }
+        if (id != null) out.put(id, buf.toString().trim());
+        return out;
+    }
+
+    // ---------- Indexing ----------
+
+    private static void buildIndex(Path indexPath, Path cranAll, Analyzer analyzer) throws IOException {
+        try (Directory dir = FSDirectory.open(indexPath)) {
+            IndexWriterConfig cfg = new IndexWriterConfig(analyzer);
+            cfg.setOpenMode(IndexWriterConfig.OpenMode.CREATE);
+            cfg.setSimilarity(new BM25Similarity(K1, B));
+
+            try (IndexWriter w = new IndexWriter(dir, cfg)) {
+                for (CranDoc cd : readCranDocs(cranAll)) {
+                    Document d = new Document();
+                    d.add(new StringField(F_ID, ne(cd.id), StringField.Store.YES));
+
+                    // Main fields with term vectors
+                    d.add(new Field(F_TITLE,  ne(cd.title),  TV_NOTSTORED));
+                    d.add(new Field(F_AUTHOR, ne(cd.author), TV_NOTSTORED));
+                    d.add(new Field(F_BODY,   ne(cd.body),   TV_NOTSTORED));
+
+                    String all = (ne(cd.title) + " " + ne(cd.author) + " " + ne(cd.body)).trim();
+                    d.add(new Field(F_ALL, all, TV_NOTSTORED));
+
+                    // Bigram fields (not stored, no TVs needed)
+                    d.add(new TextField(F_TITLE_BI, ne(cd.title), TextField.Store.NO));
+                    d.add(new TextField(F_BODY_BI,  ne(cd.body),  TextField.Store.NO));
+
+                    w.addDocument(d);
+                }
+                w.commit();
+            }
+        }
+    }
+
+    // ---------- Query building ----------
+
+    private static Query buildFirstPassQuery(String qtext, Analyzer analyzer) throws ParseException {
+        if (qtext == null) qtext = "";
+        qtext = qtext.trim();
+        if (qtext.isEmpty()) {
+            // Match nothing for empty query (avoid MatchAll to protect runfile)
+            return new BooleanQuery.Builder().build();
+        }
+
+        String[] fields = {F_TITLE, F_BODY, F_AUTHOR, F_ALL, F_TITLE_BI, F_BODY_BI};
+        Map<String,Float> boosts = new HashMap<>();
+        boosts.put(F_TITLE,    BOOST_TITLE);
+        boosts.put(F_BODY,     BOOST_BODY);
+        boosts.put(F_AUTHOR,   BOOST_AUTHOR);
+        boosts.put(F_ALL,      BOOST_ALL);
+        boosts.put(F_TITLE_BI, BOOST_TITLE_BI);
+        boosts.put(F_BODY_BI,  BOOST_BODY_BI);
+
+        MultiFieldQueryParser p = new MultiFieldQueryParser(fields, analyzer, boosts);
+        p.setDefaultOperator(QueryParser.Operator.OR);
+        p.setPhraseSlop(BODY_PHRASE_SLOP);
+
+        Query main = p.parse(QueryParser.escape(qtext));
+
+        QueryBuilder qb = new QueryBuilder(analyzer);
+        Query titlePhrase = qb.createPhraseQuery(F_TITLE, qtext, TITLE_PHRASE_SLOP);
+        Query bodyPhrase  = qb.createPhraseQuery(F_BODY,  qtext, BODY_PHRASE_SLOP);
+
+        BooleanQuery.Builder b = new BooleanQuery.Builder();
+        b.add(main, BooleanClause.Occur.SHOULD);
+        if (titlePhrase != null) b.add(new BoostQuery(titlePhrase, BOOST_TITLE_PHRASE), BooleanClause.Occur.SHOULD);
+        if (bodyPhrase  != null) b.add(new BoostQuery(bodyPhrase , BOOST_BODY_PHRASE ), BooleanClause.Occur.SHOULD);
+
+        return enforceMsm(b.build(), MSM_RULE);
+    }
+
+    /** Enforce "2<75%": at least max(2, ceil(0.75×#should-clauses)) */
+    private static Query enforceMsm(Query q, String rule) {
+        if (!(q instanceof BooleanQuery)) return q;
+        BooleanQuery bq = (BooleanQuery) q;
+        List<BooleanClause> clauses = bq.clauses();
+
+        int shouldCount = 0;
+        for (BooleanClause c : clauses) if (c.getOccur() == BooleanClause.Occur.SHOULD) shouldCount++;
+
+        int base = 2; double pct = 0.75;
+        int ms = Math.max(base, (int)Math.ceil(pct * shouldCount));
+
+        BooleanQuery.Builder nb = new BooleanQuery.Builder();
+        for (BooleanClause c : clauses) nb.add(c);
+        nb.setMinimumNumberShouldMatch(ms);
+        return nb.build();
+    }
+
+    // ---------- PRF ----------
+
+    private static Query maybeExpandWithPRF(Query original, IndexSearcher searcher) throws IOException {
+        if (!USE_PRF) return original;
+
+        TopDocs td = searcher.search(original, Math.max(PRF_DOCS, 1));
+        if (td.scoreDocs == null || td.scoreDocs.length == 0) return original;
+
+        Map<Term,Integer> tf = new HashMap<>();
+
+        for (int i = 0; i < Math.min(PRF_DOCS, td.scoreDocs.length); i++) {
+            int docId = td.scoreDocs[i].doc;
+            Terms tv = searcher.getIndexReader().getTermVector(docId, F_BODY);
+            if (tv == null) continue; // guard: term vectors might be missing
+            TermsEnum te = tv.iterator();
+            PostingsEnum pe = null;
+            while (te.next() != null) {
+                String term = te.term().utf8ToString();
+                if (EnglishAnalyzer.ENGLISH_STOP_WORDS_SET.contains(term)) continue;
+                pe = te.postings(pe, PostingsEnum.FREQS);
+                while (pe.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                    tf.merge(new Term(F_BODY, term), pe.freq(), Integer::sum);
+                }
+            }
+        }
+
+        if (tf.isEmpty()) return original;
+
+        List<Map.Entry<Term,Integer>> top =
+            tf.entrySet().stream()
+              .sorted((a,b) -> Integer.compare(b.getValue(), a.getValue()))
+              .limit(PRF_TERMS)
+              .collect(Collectors.toList());
+
+        BooleanQuery.Builder exp = new BooleanQuery.Builder();
+        for (Map.Entry<Term,Integer> e : top) {
+            exp.add(new TermQuery(e.getKey()), BooleanClause.Occur.SHOULD);
+        }
+        Query expanded = new BoostQuery(exp.build(), PRF_BOOST);
+
+        BooleanQuery.Builder with = new BooleanQuery.Builder();
+        with.add(original, BooleanClause.Occur.SHOULD);
+        with.add(expanded, BooleanClause.Occur.SHOULD);
+        return with.build();
+    }
+
+    // ---------- Reranker ----------
+
+    private static Query buildRerankProximityQuery(String qtext, Analyzer analyzer) {
+        if (qtext == null || qtext.trim().isEmpty()) {
+            return new BooleanQuery.Builder().build();
+        }
+        QueryBuilder qb = new QueryBuilder(analyzer);
+        BooleanQuery.Builder b = new BooleanQuery.Builder();
+        Query titleTight = qb.createPhraseQuery(F_TITLE, qtext, Math.max(0, TITLE_PHRASE_SLOP));
+        Query bodyTight  = qb.createPhraseQuery(F_BODY,  qtext, Math.max(1, BODY_PHRASE_SLOP - 1));
+        if (titleTight != null) b.add(new BoostQuery(titleTight, BOOST_TITLE_PHRASE), BooleanClause.Occur.SHOULD);
+        if (bodyTight  != null) b.add(new BoostQuery(bodyTight, 1.0f),                BooleanClause.Occur.SHOULD);
+        return b.build();
+    }
+
+    // ---------- Main ----------
+
+    public static void main(String[] args) throws Exception {
+        if (args.length < 3) {
+            System.err.println("Usage: java ie.tcd.saurabhdeshmukh.BM25ProRun <cran.all.1400> <cran.qry> <output.run>");
+            System.exit(1);
+        }
+        Path cranAll = Paths.get(args[0]);
+        Path cranQry = Paths.get(args[1]);
+        Path runFile = Paths.get(args[2]);
+        Path indexPath = Paths.get(INDEX_DIRECTORY);
+
+        // Analyzer
+        Analyzer analyzer = buildCranAnalyzer(/*useSyns=*/true); // returns null synonym map if empty -> safe
+
+        // (Re)build index if absent
+        boolean needIndex = true;
+        if (Files.exists(indexPath) && Files.isDirectory(indexPath)) {
+            try (Directory d = FSDirectory.open(indexPath)) {
+                needIndex = !DirectoryReader.indexExists(d);
+            }
+        }
+        if (needIndex) {
+            Files.createDirectories(indexPath);
+            buildIndex(indexPath, cranAll, analyzer);
+            System.out.println("Index built at: " + indexPath.toAbsolutePath());
+        } else {
+            System.out.println("Existing index found at: " + indexPath.toAbsolutePath());
+        }
+
+        try (Directory dir = FSDirectory.open(indexPath);
+             DirectoryReader reader = DirectoryReader.open(dir);
+             BufferedWriter bw = Files.newBufferedWriter(runFile, StandardCharsets.UTF_8);
+             PrintWriter out = new PrintWriter(bw)) {
+
+            IndexSearcher searcher = new IndexSearcher(reader);
+            searcher.setSimilarity(new BM25Similarity(K1, B));
+
+            Map<Integer, String> queries = readCranQueries(cranQry);
+            System.out.println("Loaded " + queries.size() + " queries.");
+
+            for (Map.Entry<Integer,String> e : queries.entrySet()) {
+                final int qid = e.getKey();
+                final String qtext = e.getValue();
+
+                // Build query pipeline
+                Query first = buildFirstPassQuery(qtext, analyzer);
+                Query withPrf = maybeExpandWithPRF(first, searcher);
+
+                // Search first-pass window
+                int windowSize = Math.max(RERANK_WINDOW, MAX_HITS);
+                TopDocs window = searcher.search(withPrf, windowSize);
+
+                // Second pass proximity reranking (correct 5-arg API for Lucene 8.6.3)
+                TopDocs rescored = QueryRescorer.rescore(
+                        searcher,
+                        window,
+                        buildRerankProximityQuery(qtext, analyzer),
+                        1.0,                 // weight
+                        RERANK_WINDOW        // topN to keep
+                );
+
+                ScoreDoc[] hits = rescored.scoreDocs;
+                int limit = Math.min(MAX_HITS, hits.length);
+                for (int rank = 0; rank < limit; rank++) {
+                    Document d = searcher.doc(hits[rank].doc);
+                    String docid = d.get(F_ID);
+                    if (docid == null) docid = Integer.toString(hits[rank].doc); // guard
+                    float score = hits[rank].score;
+                    // TREC format: qid Q0 docid rank score tag
+                    out.printf(Locale.ROOT, "%d Q0 %s %d %.6f BM25ProRun%n", qid, docid, rank+1, score);
+                }
+            }
+        } finally {
+            analyzer.close();
+        }
+
+        System.out.println("Runfile written to: " + runFile.toAbsolutePath());
+    }
+}
